@@ -1,0 +1,365 @@
+以下是根据您提供的《详细技术需求与架构设计文档》以及原始论文内容，进一步整合、细化并完善后的**最终版技术需求与系统设计文档**。本版本统一了术语、补充了缺失的模块（如记忆更新、超参数表、异常处理），并强化了工程落地的可操作性，供量化开发团队与数据科学家直接使用。
+
+---
+
+# 最终技术需求与系统设计文档（Final PRD & System Design Spec）
+**项目名称**：Agentic-AI 自主系统性因子生成与投资框架  
+**版本**：2.0  
+**目标**：无歧义复现论文《Beyond Prompting: An Autonomous Framework for Systematic Factor Investing via Agentic AI》
+
+---
+
+## 1. 系统架构总览
+
+系统采用**有向无环图（DAG）** 驱动，严格隔离信息集，防止任何形式的未来数据泄露。整体分为三大子系统：
+
+1. **因子发现引擎（Agentic Loop）**：基于LLM的自主迭代因子挖掘。
+2. **信号集成模块（Signal Aggregation）**：线性与非线性（LightGBM）多因子合成。
+3. **回测与绩效评估模块（Backtest & Evaluation）**：包含交易成本、换手率、风险调整收益等。
+
+数据流严格遵循信息集过滤条件：
+\[
+\mathcal{F}_t = \sigma(\{X_{j,s}\}_{j \in \mathcal{N}, s \le t})
+\]
+即 $t$ 时刻的因子值仅允许使用 $s \le t$ 的历史观测。
+
+闭环迭代流程定义为：
+\[
+\mathcal{C}_k: \mathcal{H}_k \xrightarrow{\mathrm{Gen}} \mathcal{F}_k \xrightarrow{\mathrm{Eval}} \mathcal{M}_k \xrightarrow{\mathrm{Gate}} \mathcal{D}_k
+\]
+
+---
+
+## 2. 数据层规范
+
+### 2.1 原始数据源
+- **CRSP 日度股票数据**（2004年1月 – 2024年12月）
+- 必需字段：`PERMNO`, `date`, `RET`, `PRC`, `VOL`, `SHROUT`, `CFACPR`, `SHRCD`, `EXCHCD`
+
+### 2.2 数据清洗与股票池筛选（每日独立执行）
+| 步骤 | 条件 | 说明 |
+|------|------|------|
+| 交易所过滤 | `EXCHCD` ∈ {1,2,3} | NYSE, AMEX, NASDAQ |
+| 股份类型 | `SHRCD` ∈ {10,11} | 仅普通股 |
+| 价格过滤 | `PRC >= 5.0` USD | 剔除仙股 |
+| 历史长度 | 过去252个交易日均有记录 | 保证滚动窗口稳定 |
+
+### 2.3 目标变量与基础特征集
+- **目标变量**：$R_{i,t+1}$（下一日收益率）。每日截面进行 1% 与 99% 分位数缩尾（Winsorize）。
+- **原始特征集（10个基础原语）**：
+
+| 符号 | 含义 | 计算方式 |
+|------|------|----------|
+| `ret_1d` | 滞后1日收益率 | $R_{i,t}$ |
+| `mkt_ret` | 市场收益率 | 等权或价值加权 |
+| `close_px` | 收盘价 | $P_{i,t}$ |
+| `volume` | 成交量 | $V_{i,t}$ |
+| `vol_ratio` | 成交量比率 | $V_{i,t} / \text{Ts\_Mean}(V,20)$ |
+| `realized_vol_20d` | 20日已实现波动率 | $\sqrt{252} \cdot \text{Ts\_Std}(R,20)$ |
+| `px_to_ma` | 价格/移动平均 | $P_{i,t} / \text{Ts\_Mean}(P,20)$ |
+| `mkt_vol` | 市场波动率 | 市场指数的20日波动率 |
+| `vol_growth` | 成交量增长率 | $\text{Ts\_Delta}(\log(V), 1)$ |
+| `spread_proxy` | 价差代理 | 如有效价差或 $1/P_{i,t}$ |
+
+### 2.4 算子库 $\mathcal{O}$（因子构建语法）
+- **时间序列算子**：`Ts_Mean(x, d)`, `Ts_Sum(x, d)`, `Ts_Std(x, d)`, `Ts_Delay(x, d)`, `Ts_Delta(x, d)`
+- **横截面算子**：`Cs_Rank(x)`, `Cs_Zscore(x)`
+- **算术算子**：`Add`, `Sub`, `Mul`, `Div`, `Abs`, `Sign`, `Neg`
+- **逻辑/比较算子（可选）**：`If(cond, a, b)`
+
+**约束**：表达式深度 ≤ 3，禁止使用未来函数（如 `Ts_Delay` 只能使用负延迟）。
+
+---
+
+## 3. 代理式AI因子发现引擎（Agentic Loop）
+
+### 3.1 核心算法流程（对应论文 Algorithm 1）
+
+```
+输入: 原始特征 X, 算子集 O, 因子语法 G, 阈值 Θ = {τ_sig, τ_econ, τ_fail}, 样本内窗口 T_IS
+输出: 最终因子库 L_final
+
+初始化:
+    L_final = ∅
+    S_0 = 初始研究策略（如“探索基于成交量的信号”）
+
+for k = 1 to K:
+    # Step 1: 因子假设合成
+    F_k = LLM.generate_factors(S_{k-1}, O, G)   # 生成 n 个候选因子表达式
+    
+    # Step 2: 因子构建与标准化
+    for f in F_k:
+        计算 f_{i,t} for t in T_IS
+        每日横截面标准化: f_{i,t} = Cs_Zscore( winsorize(f_{i,t}, 0.01) )
+    
+    # Step 3: 统计回测
+    for f in F_k:
+        计算 IC_t = corr(rank(f_{i,t}), rank(R_{i,t+1}))
+        计算 t_IC = mean(IC) / (std(IC)/√T)
+        构建多空组合 R_LS 并计算 SR_LS, 年化收益等
+        m_f = [t_IC, SR_LS, ...]
+    
+    # Step 4: 门控选择
+    for f in F_k:
+        if |t_IC| >= τ_sig and SR_LS >= τ_econ:
+            L_final = L_final ∪ {f}; D(f) = Promote
+        elif |t_IC| < τ_fail:
+            D(f) = Retire
+        else:
+            D(f) = Hold
+    
+    # Step 5: 策略更新（Reflection）
+    E_k = {m_f for f in F_k}
+    L_k = {(f, D(f)) for f in F_k}
+    S_k = LLM.reflect(S_{k-1}, E_k, L_k)   # 更新搜索策略
+```
+
+### 3.2 LLM 智能体接口规范
+
+#### 3.2.1 输入提示结构（JSON 格式）
+```json
+{
+  "role": "system",
+  "content": "你是量化研究员。可用特征: [ret_1d, volume, ...]。可用算子: [Ts_Mean, Cs_Rank, ...]。因子表达式必须使用这些原语。"
+}
+{
+  "role": "user",
+  "content": "当前因子库包含: [因子A(IC=0.025), 因子B(IC=0.018)]。上一轮失败原因: 过高的换手率。请生成3个新因子。"
+}
+```
+
+#### 3.2.2 强制输出格式（ReAct 分离）
+```json
+{
+  "Reasoning": "经济逻辑：短期成交量激增但未完全吸收，预测次日价格反转。",
+  "Hypothesis_Name": "Flow_Shock_Reversal",
+  "Formula": "Neg( Cs_Zscore( Ts_Delta(volume,1) ) )",
+  "Expected_Sign": -1
+}
+```
+
+#### 3.2.3 语法校验与错误处理
+- 后端必须实现 **AST 解析器**，检查 `Formula` 是否只包含允许的算子与特征。
+- 若解析失败，系统自动生成错误观测并重新调用 LLM（最多重试 3 次）。
+- 禁止使用未定义变量或未来函数（如 `Ts_Delay(x, -1)`）。
+
+### 3.3 记忆与状态更新
+- 维护一个 **因子库元数据表**：包含因子名称、表达式、IC、SR、门控决策、生成时间。
+- 策略状态 $S_t$ 是一个结构化文档，包含：
+  - 成功模式总结（如“排名类算子效果较好”）
+  - 失败模式总结（如“过高波动率因子易失效”）
+  - 当前探索区域（如“聚焦中期动量”）
+
+---
+
+## 4. 评估与门控模块详细参数
+
+### 4.1 绩效指标计算公式
+
+| 指标 | 公式 |
+|------|------|
+| 日度 Rank IC | $IC_t = \text{Corr}(\text{rank}(f_{i,t}), \text{rank}(R_{i,t+1}))$ |
+| t-statistic | $t_{IC} = \frac{\bar{IC}}{\sigma_{IC} / \sqrt{T_{IS}}}$ |
+| 多空收益（等权） | $R_{LS,t} = \frac{1}{|Q_{top}|}\sum_{i\in Q_{top}} R_{i,t} - \frac{1}{|Q_{bottom}|}\sum_{i\in Q_{bottom}} R_{i,t}$ |
+| 年化夏普 | $SR_{LS} = \sqrt{252} \cdot \frac{E[R_{LS,t}]}{\text{Std}(R_{LS,t})}$ |
+
+### 4.2 门控阈值（硬编码）
+| 阈值 | 符号 | 推荐值 | 来源 |
+|------|------|--------|------|
+| 统计显著性 | $\tau_{sig}$ | 3.0 | Harvey et al. (2016) |
+| 经济显著性 | $\tau_{econ}$ | 1.0（年化夏普） | 论文表III |
+| 失败阈值 | $\tau_{fail}$ | 1.0 | 低于此值直接淘汰 |
+
+**决策逻辑**：
+- Promote：`|t_IC| >= 3.0` **且** `SR_LS >= 1.0`
+- Retire：`|t_IC| < 1.0`
+- Hold：其他情况（保留至下一轮再评估）
+
+---
+
+## 5. 多因子集成模型（Signal Aggregation）
+
+### 5.1 线性基准
+- **等权 Z-score 平均**：
+  \[
+  S_{i,t} = \frac{1}{M} \sum_{m=1}^M \text{Cs\_Zscore}(f_{m,i,t})
+  \]
+- 其中 $f_{m,i,t}$ 为已推广因子（Promoted Factors）的值。
+
+### 5.2 LightGBM 非线性模型
+
+#### 5.2.1 数学形式
+第 $k$ 棵树迭代优化：
+\[
+\mathcal{L}^{(k)} = \sum_{i,t} L(R_{i,t+1}, \hat{R}_{i,t+1}^{(k-1)} + f_k(\mathbf{x}_{i,t})) + \gamma J + \frac{1}{2}\lambda \sum_{j=1}^J w_j^2
+\]
+- $L$：平方误差损失
+- $J$：叶子节点数
+- $w_j$：叶子权重
+- $\gamma$：叶子数惩罚（L1）
+- $\lambda$：权重惩罚（L2）
+
+#### 5.2.2 关键超参数（需通过时序CV调优）
+| 参数 | 含义 | 搜索范围 | 论文推荐/备注 |
+|------|------|----------|----------------|
+| `boosting_type` | 提升类型 | `goss` | 梯度单边采样 |
+| `num_leaves` | 叶子数 | 31, 63, 127 | 控制复杂度 |
+| `max_depth` | 最大深度 | 8, 10, 12 | 限制过拟合 |
+| `learning_rate` | $\eta$ | 0.01, 0.05, 0.1 | 收缩率 |
+| `n_estimators` | 树数量 | 1000–5000 | 早停法停止 |
+| `lambda_l1` | L1正则 | 0, 0.1, 1.0 | 特征稀疏 |
+| `lambda_l2` | L2正则 | 0, 0.1, 1.0 | 权重衰减 |
+| `subsample` | 行采样 | 0.7, 0.8, 1.0 | 增加鲁棒性 |
+| `feature_fraction` | 列采样 | 0.7, 0.8, 1.0 | 降低共线性 |
+| `enable_bundle` | EFB | `True` | 互斥特征捆绑 |
+
+#### 5.2.3 滚动训练协议
+- **训练窗口**：过去 3 年（或从起点到当前年）
+- **预测窗口**：下一年（例如用 2004-2016 训练，预测 2017）
+- **样本内截止**：2020-12-31，之后为 **冻结期**（不再更新模型）
+
+---
+
+## 6. 回测与绩效评估模块
+
+### 6.1 组合构建规则（每日执行）
+1. 根据集成得分 $S_{i,t}$ 对所有股票排序。
+2. 分为 10 个等数量分位组合（D1–D10）。
+3. **多空组合**：$R_{LS,t} = R_{D10,t} - R_{D1,t}$（等权）。
+
+### 6.2 风险调整后 Alpha 计算
+- 对 $R_{LS,t}$ 时间序列回归到标准因子模型：
+  - CAPM（市场超额收益）
+  - Fama-French 3因子（Mkt, SMB, HML）
+  - Carhart 4因子（+ MOM）
+  - Fama-French 5因子（+ RMW, CMA）
+  - FF6（+ MOM）
+- 报告截距 $\alpha$ 及其 t-stat（Newey-West 调整，滞后5期）。
+
+### 6.3 交易成本与换手率
+
+#### 6.3.1 成本假设
+- **单向成本**：$c = 0.0003$（3 bps），包含佣金、滑点、冲击。
+- **多空组合双边摩擦**：每换手一次，扣除 $2c$。
+
+#### 6.3.2 换手率计算
+每日多空组合权重（等权，多头权重 $+1/N_{long}$，空头权重 $-1/N_{short}$）：
+\[
+\text{Turnover}_t = \sum_i |w_{i,t} - w_{i,t-1} \times \frac{1+R_{i,t}}{1+R_{P,t}}|
+\]
+其中 $R_{P,t}$ 为组合当日毛收益。
+
+#### 6.3.3 净收益
+\[
+R_{net,t} = R_{gross,t} - c \times \text{Turnover}_t
+\]
+
+### 6.4 输出报告要求（至少包含）
+- 表III：单因子绩效（IC, Sharpe, Sortino, Calmar, 最大回撤）
+- 表IV：分组收益与多空 spread
+- 表V：风险调整后 Alpha
+- 表VI：多因子组合季度/年度绩效
+- 表VII：多因子模型 Alpha
+- 表X：不同持有期（H1–H7）收益衰减
+- 表XI：季度换手率与净夏普
+- 图4–图8：累计收益曲线、IC分布、对比图
+
+---
+
+## 7. 实验设置与超参数表
+
+### 7.1 时间窗口划分
+| 用途 | 时间段 | 说明 |
+|------|--------|------|
+| 因子发现与训练 | 2004-01 – 2020-12 | 用于迭代生成因子、训练 LightGBM |
+| 样本外验证 | 2021-01 – 2024-12 | 冻结一切模型，仅评估 |
+
+### 7.2 迭代参数
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| 最大迭代轮数 $K$ | 20 | 可提前停止 |
+| 每轮生成因子数 | 5–10 | 避免LLM输出过载 |
+| 因子库最大容量 | 50 | 超过则按IC排序淘汰最差 |
+
+### 7.3 LLM 配置
+| 参数 | 建议值 |
+|------|--------|
+| 模型 | GPT-4 / Claude-3 / DeepSeek-V3 |
+| Temperature | 0.2（平衡探索与确定性） |
+| Max tokens | 2048 |
+
+---
+
+## 8. 非功能性需求与工程约束
+
+### 8.1 可复现性
+- 所有随机种子固定（`numpy`, `pandas`, `lightgbm`, `sklearn`）。
+- LLM 调用记录完整 prompt 与 response，并存档。
+- 数据预处理脚本支持哈希校验。
+
+### 8.2 性能要求
+- 因子计算：使用 `polars` 或 `numba` 加速，避免纯 Python 循环。
+- 回测部分：支持并行化（按因子或按时间切片）。
+- LightGBM 训练：启用 GPU（可选），内存占用 < 32GB。
+
+### 8.3 模块化接口
+建议代码目录结构：
+```
+agentic_factor/
+├── data/
+│   ├── loader.py
+│   └── preprocess.py
+├── factors/
+│   ├── grammar.py
+│   ├── evaluator.py
+│   └── gatekeeper.py
+├── llm_agent/
+│   ├── prompts.py
+│   ├── client.py
+│   └── memory.py
+├── aggregation/
+│   ├── linear.py
+│   └── lgbm_model.py
+├── backtest/
+│   ├── portfolio.py
+│   ├── costs.py
+│   └── reporting.py
+├── config.yaml
+└── main.py
+```
+
+### 8.4 异常处理
+- LLM 输出解析失败 → 记录错误，跳过该因子，继续迭代。
+- 因子计算产生 NaN/Inf → 剔除该日，若超过5%天数则直接淘汰。
+- 内存溢出 → 分批处理或降采样。
+
+---
+
+## 9. 验收标准
+
+| 编号 | 标准 | 容忍度 |
+|------|------|--------|
+| AC-01 | 数据清洗后股票数与表I一致（约8052只） | ±5% |
+| AC-02 | 能运行至少3轮完整因子发现闭环 | 必须 |
+| AC-03 | 单因子平均多空夏普 > 1.0 | 是 |
+| AC-04 | LightGBM 多空组合样本外年化夏普 > 2.5 | 目标3.0±20% |
+| AC-05 | 扣除3bps成本后净夏普仍 > 1.5 | 是 |
+| AC-06 | 所有论文图表可复现（趋势一致） | 视觉+数值验证 |
+| AC-07 | 无任何未来数据泄露（人工审查代码） | 0容忍 |
+
+---
+
+## 10. 附录：关键公式速查表
+
+| 名称 | 公式 |
+|------|------|
+| 日度 IC | $IC_t = \rho_{\text{rank}}(f_{i,t}, R_{i,t+1})$ |
+| t-stat | $t = \frac{\bar{IC}}{\sigma_{IC}/\sqrt{T}}$ |
+| 多空收益 | $R_{LS,t} = \bar{R}_{top} - \bar{R}_{bottom}$ |
+| 夏普比率 | $SR = \sqrt{252} \cdot \frac{\mu_{LS}}{\sigma_{LS}}$ |
+| 换手率 | $\text{Turn}_t = \sum_i \| w_{i,t} - w_{i,t-1} \cdot \frac{1+R_{i,t}}{1+R_{P,t}} \|$ |
+| 净收益 | $R_{net,t} = R_{gross,t} - 0.0003 \cdot \text{Turn}_t$ |
+
+---
+
+**文档结束**。此文档可作为开发团队的实施蓝图，所有数学定义、工程接口和验收标准均已明确，可进入开发阶段。
